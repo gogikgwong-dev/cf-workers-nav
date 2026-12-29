@@ -1,11 +1,5 @@
 import worker from "../workers.js";
 
-// EdgeOne exposes environment variables differently by runtime:
-// - EdgeOne Pages/Makers edge functions: context.env
-// - EdgeOne standalone Edge Functions: a global `env` object (env.NAME)
-// - Node-like runtimes: process.env
-// Some setups also inject each variable as a bare global. Capture the
-// globals at module scope, before any local `env` binding can shadow them.
 const GLOBAL_ENV = typeof env !== "undefined" ? env : undefined;
 const GLOBAL_ADMIN_PASSWORD =
   typeof ADMIN_PASSWORD !== "undefined" ? ADMIN_PASSWORD : undefined;
@@ -26,24 +20,43 @@ function pickEnvValue(...values) {
   return undefined;
 }
 
-// EdgeOne Makers KV only provides get/put/delete/list: put(key, value)
-// takes no metadata/expirationTtl options and there is no
-// getWithMetadata (see pages.edgeone.ai/document/kv-storage). workers.js
-// was written for Cloudflare KV and calls getWithMetadata() during
-// login rate-limiting, which threw on EdgeOne and made every login
-// fail with a generic password error. Adapt the binding to the
-// Cloudflare-shaped API workers.js expects.
+// Fallback until an EdgeOne KV namespace is approved and bound as
+// CARD_ORDER. Without any KV binding, login rate-limiting threw and
+// every login failed with a generic password error. Per-isolate only,
+// not persistent; bind a real KV namespace for persistence.
+const memoryStore = new Map();
+const memoryKv = {
+  async get(key) {
+    return memoryStore.has(key) ? memoryStore.get(key) : null;
+  },
+  async put(key, value) {
+    memoryStore.set(key, value);
+  },
+  async delete(key) {
+    memoryStore.delete(key);
+  },
+  async list(options = {}) {
+    const prefix = options.prefix ?? "";
+    return {
+      keys: [...memoryStore.keys()]
+        .filter((name) => name.startsWith(prefix))
+        .map((name) => ({ name })),
+      list_complete: true,
+    };
+  },
+};
+
+// EdgeOne Makers KV only provides get/put/delete/list, no
+// getWithMetadata/metadata. Adapt to the Cloudflare-shaped API.
 function adaptKv(kv) {
-  if (!kv || typeof kv.get !== "function") return kv;
-  if (typeof kv.getWithMetadata === "function") return kv;
+  const base = kv && typeof kv.get === "function" ? kv : memoryKv;
+  if (typeof base.getWithMetadata === "function") return base;
   return {
-    get: (...args) => kv.get(...args),
-    delete: (...args) => kv.delete(...args),
-    // Drop Cloudflare-only options (metadata/expirationTtl); callers
-    // already embed expiry/timestamp in the value or key name.
-    put: (key, value) => kv.put(key, value),
+    get: (...args) => base.get(...args),
+    delete: (...args) => base.delete(...args),
+    put: (key, value) => base.put(key, value),
     async getWithMetadata(key) {
-      const value = await kv.get(key);
+      const value = await base.get(key);
       let metadata = null;
       try {
         const parsed = JSON.parse(value);
@@ -54,7 +67,7 @@ function adaptKv(kv) {
       return { value, metadata };
     },
     async list(options) {
-      const result = await kv.list(options);
+      const result = await base.list(options);
       const keys = (result?.keys ?? []).map((entry) => ({
         ...entry,
         metadata: entry.metadata ?? {
